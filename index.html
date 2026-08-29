@@ -1,0 +1,424 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>アキレスと亀</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%;overflow:hidden;background:#080c18}
+  body{
+    font-family:"Hiragino Sans","Yu Gothic UI","Meiryo",system-ui,sans-serif;
+    color:#e9edfa;-webkit-font-smoothing:antialiased;
+    user-select:none;cursor:crosshair;
+  }
+  canvas{display:block;position:fixed;top:0;left:0;width:100%;height:100%}
+  .mono{font-family:ui-monospace,Consolas,"Courier New",monospace;font-variant-numeric:tabular-nums}
+
+  #hud{
+    position:fixed;top:20px;left:20px;z-index:5;
+    background:rgba(10,15,30,.72);backdrop-filter:blur(10px);
+    border:1px solid rgba(120,140,200,.18);border-radius:14px;
+    padding:14px 16px 12px;width:300px;
+    box-shadow:0 18px 50px -20px rgba(0,0,0,.9);
+    cursor:default;
+  }
+  #hud h1{font-size:11px;letter-spacing:.22em;color:#8592b8;font-weight:600;margin-bottom:11px}
+  .row{display:flex;align-items:baseline;gap:10px;margin:5px 0}
+  .k{color:#8592b8;width:60px;flex:none;font-size:11px;letter-spacing:.04em}
+  .v{color:#e9edfa;font-size:12.5px;word-break:break-all;line-height:1.4;flex:1}
+  #note{
+    margin-top:11px;padding-top:10px;border-top:1px solid rgba(120,140,200,.14);
+    font-size:11.5px;line-height:1.65;color:#9aa6cc;min-height:3.3em
+  }
+  #foll{margin-top:10px;font-size:11px;color:#8592b8;display:flex;align-items:center;gap:7px;cursor:pointer}
+  #foll .dot{width:8px;height:8px;border-radius:50%;background:#3a4468;transition:.2s;flex:none}
+  #foll.on{color:#4fd3a6}
+  #foll.on .dot{background:#4fd3a6;box-shadow:0 0 10px #4fd3a6}
+
+  #hint{
+    position:fixed;left:0;right:0;bottom:14px;text-align:center;z-index:5;
+    font-size:11.5px;color:#6b769c;pointer-events:none
+  }
+  #hint b{color:#c3cbe6;font-weight:600}
+
+  #warn{
+    position:fixed;left:50%;bottom:44px;transform:translateX(-50%);z-index:6;
+    font-size:12.5px;padding:8px 16px;border-radius:999px;
+    background:rgba(245,181,63,.12);border:1px solid rgba(245,181,63,.35);
+    color:#f5b53f;opacity:0;transition:opacity .25s;pointer-events:none;white-space:nowrap
+  }
+  #warn.show{opacity:1;animation:pulse 1.8s ease-in-out infinite}
+  @keyframes pulse{0%,100%{opacity:.55}50%{opacity:1}}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+
+<div id="hud">
+  <h1>ACHILLES &amp; THE TORTOISE</h1>
+  <div class="row"><span class="k">ステップ n</span><span class="v mono" id="vn">0</span></div>
+  <div class="row"><span class="k">時刻 t</span><span class="v mono" id="vt">0</span></div>
+  <div class="row"><span class="k">残り時間</span><span class="v mono" id="vr">1</span></div>
+  <div class="row"><span class="k">距離差</span><span class="v mono" id="vg">1</span></div>
+  <div class="row"><span class="k">倍率</span><span class="v mono" id="vz">&times;1</span></div>
+  <div id="note"></div>
+  <div id="foll"><span class="dot"></span><span>自動追従（A）: OFF</span></div>
+</div>
+
+<div id="hint">
+  <b>左クリック</b> = 次のステップ（t が +1/2&#8319;）
+  <b>ホイール</b> = ズーム（Shift で高速）
+  <b>A</b> = 自動追従
+  <b>R</b> = リセット
+</div>
+<div id="warn"></div>
+
+<script>
+(function(){
+"use strict";
+
+/* ─────────────────────────────────────────────────────────────
+   モデル
+     アキレス x = 2t   （原点から出発・速さ2）
+     亀       x = 1+t  （1だけ先行・速さ1）
+     追いつくのは t = 1, x = 2。
+
+   ゼノン流のステップ n（「アキレスが亀のいた地点に着く」を n 回）では
+     t_n  = 1 - 2^-n      →  n 回目のクリックで t はちょうど 1/2^n 進む
+     距離差 = 2^-n
+
+   n は整数のまま保持し、画面上の位置は指数 (z - n) だけで計算するので
+   n が数百・数千になっても浮動小数点で潰れない。
+   ───────────────────────────────────────────────────────────── */
+
+var cv  = document.getElementById("cv");
+var ctx = cv.getContext("2d");
+var W = 0, H = 0, DPR = 1;
+
+var n = 0;           // ステップ数（整数）
+var s = 1;           // n-1 → n の補間 0..1（1 = 到着済み）
+var z = 0, zT = 0;   // ズーム指数（画面倍率 = 2^z）
+var follow = false;
+var DUR = 0.42;      // 1ステップのアニメ時間（秒）
+var runPhase = 0;
+
+var Mx = 0, basePx = 0, groundY = 0;
+
+function resize(){
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1);
+  H = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 1);
+  cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  Mx = W * 0.80;
+  basePx = Math.max(60, (Mx - 90) / 2.15);
+  groundY = Math.round(H * 0.56);
+}
+window.addEventListener("resize", resize);
+resize();
+
+/* ── 厳密な十進表示（BigInt） ─────────────────────────────── */
+var CAP = 2200;
+function decGap(k){                       // 2^-k
+  if(k === 0) return "1";
+  if(k > CAP) return "0.000… (0 が約 " + Math.floor(k * 0.30103) + " 個続く)";
+  var f = (BigInt(5) ** BigInt(k)).toString();
+  return "0." + new Array(k - f.length + 1).join("0") + f;
+}
+function decT(k){                          // 1 - 2^-k
+  if(k === 0) return "0";
+  if(k > CAP) return "0.999… (9 が約 " + Math.floor(k * 0.30103) + " 個続く)";
+  var d = ((BigInt(10) ** BigInt(k)) - (BigInt(5) ** BigInt(k))).toString();
+  return "0." + new Array(k - d.length + 1).join("0") + d;
+}
+function trunc(str, m){ return str.length <= m ? str : str.slice(0, m) + "…"; }
+
+var SUP = {"-":"⁻","0":"⁰","1":"¹","2":"²","3":"³",
+           "4":"⁴","5":"⁵","6":"⁶","7":"⁷","8":"⁸","9":"⁹"};
+function sup(v){
+  return String(v).split("").map(function(c){ return SUP[c] || c; }).join("");
+}
+function sci(exp2){                        // 2^exp2 → ×10^k 表記
+  var e = exp2 * 0.30102999566398;
+  if(Math.abs(e) < 4){
+    var v = Math.pow(2, exp2);
+    return "×" + (v >= 100 ? v.toFixed(0) : v.toFixed(2));
+  }
+  var k = Math.floor(e), m = Math.pow(10, e - k);
+  return "×" + m.toFixed(2) + "×10" + sup(k);
+}
+
+var NOTES = [
+  [0,   "亀は 1 m 先。アキレスは亀の 2 倍の速さ。さあ追いかけよう。"],
+  [1,   "アキレスが亀のいた地点に着いた。だが亀はその先へ進んでいる。"],
+  [3,   "同じことの繰り返し。距離は毎回きっちり半分になる。"],
+  [8,   "距離差は 1 cm を切った。もう肉眼では区別できない。"],
+  [11,  "距離差 < 0.5 mm。ズームしないと 2 匹は 1 点に見える。"],
+  [17,  "距離差 < 8 μm。髪の毛の太さより細かい。"],
+  [24,  "距離差 < 60 nm。可視光の波長より短い。もう「見る」ことはできない。"],
+  [30,  "距離差 < 1 nm。原子 1 個分。それでもまだ追いついていない。"],
+  [40,  "距離差 < 1 pm。原子核と電子雲のあいだ。"],
+  [46,  "距離差 < 陽子の直径。"],
+  [53,  "倍精度浮動小数点なら 1 + 差 = 1 と丸められる領域。計算機は「追いついた」と言う。"],
+  [70,  "物理的な意味を失った距離。それでも数学は半分にし続けられる。"],
+  [115, "距離差 < プランク長。空間を分割できるという前提自体が怪しくなる。"],
+  [200, "無限に繰り返しても t は 1 に達しない。—— なのに現実のアキレスは t=1 で亀を追い抜く。"],
+  [400, "有限の時間は無限個の瞬間に分割できる。パラドックスの正体はそこにある。"]
+];
+function noteFor(k){
+  var t = NOTES[0][1];
+  for(var i = 0; i < NOTES.length; i++){ if(k >= NOTES[i][0]) t = NOTES[i][1]; }
+  return t;
+}
+
+/* ── HUD ──────────────────────────────────────────────────── */
+var $n = document.getElementById("vn"), $t = document.getElementById("vt"),
+    $r = document.getElementById("vr"), $g = document.getElementById("vg"),
+    $z = document.getElementById("vz"), $note = document.getElementById("note"),
+    $foll = document.getElementById("foll"), $warn = document.getElementById("warn");
+
+function updateHUD(){
+  $n.textContent = n;
+  $t.textContent = trunc(decT(n), 28) + (n > 0 ? "  = 1 - 1/2" + sup(n) : "");
+  $r.textContent = trunc(decGap(n), 22) + " 秒" + (n > 0 ? "  = 1/2" + sup(n) : "");
+  $g.textContent = trunc(decGap(n), 22) + " m";
+  $note.textContent = noteFor(n);
+}
+function setFollow(v){
+  follow = v;
+  $foll.className = v ? "on" : "";
+  $foll.lastElementChild.textContent = "自動追従（A）: " + (v ? "ON" : "OFF");
+}
+$foll.addEventListener("click", function(){ setFollow(!follow); });
+
+/* ── 入力 ─────────────────────────────────────────────────── */
+function step(){ n += 1; s = 0; updateHUD(); }
+function reset(){ n = 0; s = 1; z = 0; zT = 0; setFollow(false); updateHUD(); }
+
+cv.addEventListener("mousedown", function(e){ if(e.button === 0) step(); });
+cv.addEventListener("contextmenu", function(e){ e.preventDefault(); });
+
+window.addEventListener("wheel", function(e){
+  e.preventDefault();
+  var d = e.deltaY * (e.deltaMode === 1 ? 16 : (e.deltaMode === 2 ? 400 : 1));
+  zT += (-d * 0.0055) * (e.shiftKey ? 6 : 1);
+  if(zT < -3) zT = -3;
+  if(zT > 8000) zT = 8000;
+  if(follow) setFollow(false);
+}, {passive:false});
+
+window.addEventListener("keydown", function(e){
+  var k = e.key.toLowerCase();
+  if(k === " " || k === "enter"){ e.preventDefault(); step(); }
+  else if(k === "r"){ reset(); }
+  else if(k === "a"){ setFollow(!follow); }
+});
+
+/* ── 描画パーツ ───────────────────────────────────────────── */
+function drawTortoise(x, gy, moving, ph){
+  var bob = moving ? Math.sin(ph * 2) * 0.8 : 0;
+  ctx.save();
+  ctx.translate(x, gy + bob);
+  var la = moving ? Math.sin(ph * 4) * 2.5 : 0;
+  ctx.fillStyle = "#2f9d7c";
+  ctx.fillRect(-11 + la, -6, 5, 7);
+  ctx.fillRect(5 - la, -6, 5, 7);
+  ctx.fillStyle = "#3fbf94";
+  ctx.fillRect(7, -15, 8, 6);
+  ctx.beginPath(); ctx.ellipse(16, -13, 6.4, 4.6, -0.12, 0, 6.2832); ctx.fill();
+  ctx.fillStyle = "#08111f";
+  ctx.beginPath(); ctx.arc(18.2, -14.2, 1.15, 0, 6.2832); ctx.fill();
+  var g = ctx.createLinearGradient(0, -26, 0, -4);
+  g.addColorStop(0, "#83f2c8"); g.addColorStop(1, "#2b8b6d");
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.ellipse(0, -10, 16, 12, 0, Math.PI, 0); ctx.fill();
+  ctx.fillStyle = "#37a883";
+  ctx.fillRect(-16, -10, 32, 3.2);
+  ctx.strokeStyle = "rgba(8,20,16,.42)"; ctx.lineWidth = 1.1;
+  for(var i = -1; i <= 1; i++){
+    ctx.beginPath(); ctx.moveTo(i * 7.5, -10); ctx.lineTo(i * 4.6, -20.6); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawAchilles(x, gy, moving, ph){
+  var bob = moving ? Math.abs(Math.sin(ph * 4)) * 1.6 : 0;
+  var sw  = moving ? Math.sin(ph * 4) : 0;
+  var sw2 = moving ? Math.cos(ph * 4) : 0;
+  ctx.save();
+  ctx.translate(x, gy - bob);
+  ctx.strokeStyle = "#f5b53f"; ctx.lineCap = "round"; ctx.lineJoin = "round";
+  ctx.lineWidth = 3.6;
+  ctx.beginPath();
+  ctx.moveTo(0, -19); ctx.lineTo(moving ? sw * 7 : -4, -10);  ctx.lineTo(moving ? sw * 13 : -6, 0);
+  ctx.moveTo(0, -19); ctx.lineTo(moving ? -sw * 7 : 4, -10);  ctx.lineTo(moving ? -sw * 13 : 7, 0);
+  ctx.stroke();
+  ctx.lineWidth = 4.2;
+  ctx.beginPath(); ctx.moveTo(-1, -19); ctx.lineTo(2.5, -36); ctx.stroke();
+  ctx.lineWidth = 3.1;
+  ctx.beginPath();
+  ctx.moveTo(1.5, -33); ctx.lineTo(moving ? -sw2 * 9 : -7, -27); ctx.lineTo(moving ? -sw2 * 12 - 3 : -12, -33);
+  ctx.moveTo(1.5, -33); ctx.lineTo(moving ?  sw2 * 9 :  8, -27); ctx.lineTo(moving ?  sw2 * 12 + 3 :  13, -31);
+  ctx.stroke();
+  ctx.fillStyle = "#f7c765";
+  ctx.beginPath(); ctx.arc(3.2, -42, 5.6, 0, 6.2832); ctx.fill();
+  ctx.strokeStyle = "#ff8a5c"; ctx.lineWidth = 2.6;
+  ctx.beginPath();
+  ctx.moveTo(1.5, -47.5);
+  ctx.quadraticCurveTo(-2, -56, -11, -55 + sw2 * 2);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function marker(x, gy, color, label, h, side){
+  // ラベルが画面外に出るなら反対側へ逃がす
+  if(side < 0 && x - 130 < 6) side = 1;
+  else if(side > 0 && x + 130 > W - 6) side = -1;
+  ctx.save();
+  ctx.strokeStyle = color; ctx.lineWidth = 1;
+  ctx.setLineDash([3, 4]);
+  ctx.beginPath(); ctx.moveTo(x, gy + 5); ctx.lineTo(x, gy - h); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.beginPath();
+  ctx.moveTo(x, gy - h); ctx.lineTo(x + side * 12, gy - h - 9); ctx.lineTo(x + side * 62, gy - h - 9);
+  ctx.stroke();
+  ctx.fillStyle = color;
+  ctx.font = "600 10.5px ui-monospace,Consolas,monospace";
+  ctx.textAlign = side > 0 ? "left" : "right";
+  ctx.fillText(label, x + side * 60, gy - h - 13.5);
+  ctx.beginPath(); ctx.arc(x, gy, 2.6, 0, 6.2832); ctx.fill();
+  ctx.restore();
+}
+
+/* ── メインループ ─────────────────────────────────────────── */
+var last = performance.now();
+
+function frame(now){
+  var dt = Math.min(0.05, (now - last) / 1000); last = now;
+
+  // 起動直後にサイズが 0 で来る環境があるので毎フレーム確認
+  if(window.innerWidth !== W || window.innerHeight !== H) resize();
+
+  if(s < 1){ s = Math.min(1, s + dt / DUR); runPhase += dt * 11; }
+  if(follow) zT = n;
+  z += (zT - z) * Math.min(1, dt * 11);
+
+  var moving = s < 1;
+
+  // 位置は指数演算で。P = 2^(z-n)
+  var P   = Math.pow(2, z - n);
+  var gU  = 2 - s;                       // 亀の残距離 = 2^-n * gU
+  var offT = gU * P * basePx;            // 亀 → 到達点 のピクセル距離
+  if(!isFinite(offT)) offT = 4e6;
+  offT = Math.min(offT, 4e6);
+  var offA = Math.min(offT * 2, 8e6);
+  var xT = Mx - offT;
+  var xA = Mx - offA;
+  var gapPx = offT;
+
+  /* 背景 */
+  var bg = ctx.createRadialGradient(Mx * 0.72, groundY - 50, 40, Mx * 0.72, groundY, Math.max(W, H) * 0.95);
+  bg.addColorStop(0, "#17213e"); bg.addColorStop(1, "#070b16");
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+
+  /* ゼノン地点の目盛り（到達点から 2^-k の距離） */
+  var kLo = Math.ceil(z - Math.log(W * 1.15 / basePx) / Math.LN2);
+  var kHi = Math.floor(z - Math.log(2 / basePx) / Math.LN2);
+  if(kLo < -1) kLo = -1;
+  if(kHi > n) kHi = n;
+  ctx.textAlign = "center";
+  for(var k = kLo; k <= kHi; k++){
+    var off = Math.pow(2, z - k) * basePx;
+    if(!isFinite(off) || off > W * 1.2 || off < 1.5) continue;
+    var px = Mx - off;
+    var a = Math.min(1, off / 60) * 0.5;
+    ctx.strokeStyle = "rgba(126,144,196," + a.toFixed(3) + ")";
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(px, groundY - 7); ctx.lineTo(px, groundY + 7); ctx.stroke();
+    if(off > 46){
+      ctx.fillStyle = "rgba(126,144,196," + (a * 0.95).toFixed(3) + ")";
+      ctx.font = "10px ui-monospace,Consolas,monospace";
+      ctx.fillText(k < 0 ? "START" : "P" + sup(k), px, groundY + 21);
+    }
+  }
+
+  /* 地面 */
+  var gl = ctx.createLinearGradient(0, 0, W, 0);
+  gl.addColorStop(0, "rgba(110,128,180,.10)");
+  gl.addColorStop(0.8, "rgba(150,170,230,.42)");
+  gl.addColorStop(1, "rgba(110,128,180,.10)");
+  ctx.strokeStyle = gl; ctx.lineWidth = 1.4;
+  ctx.beginPath(); ctx.moveTo(0, groundY + 0.5); ctx.lineTo(W, groundY + 0.5); ctx.stroke();
+
+  /* 到達点 t = 1 */
+  ctx.save();
+  ctx.strokeStyle = "rgba(245,181,63,.40)"; ctx.lineWidth = 1.2; ctx.setLineDash([2, 6]);
+  ctx.beginPath(); ctx.moveTo(Mx, groundY - 200); ctx.lineTo(Mx, groundY + 64); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = "rgba(245,181,63,.62)";
+  ctx.font = "600 10.5px ui-monospace,Consolas,monospace";
+  ctx.textAlign = "left";
+  ctx.fillText("LIMIT  t = 1", Mx + 9, groundY - 206);
+  ctx.restore();
+
+  /* 距離差のブラケット */
+  if(gapPx > 34 && xA > -600){
+    var by = groundY + 42;
+    ctx.strokeStyle = "rgba(160,178,230,.5)"; ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(xA, by - 4); ctx.lineTo(xA, by + 4);
+    ctx.moveTo(xA, by);     ctx.lineTo(xT, by);
+    ctx.moveTo(xT, by - 4); ctx.lineTo(xT, by + 4);
+    ctx.stroke();
+    ctx.fillStyle = "rgba(190,203,240,.85)";
+    ctx.font = "11px ui-monospace,Consolas,monospace";
+    ctx.textAlign = "center";
+    ctx.fillText("1/2" + sup(n) + (gapPx > 190 ? "  = " + trunc(decGap(n), 18) : ""), (xA + xT) / 2, by + 16);
+  }
+
+  /* 亀とアキレス */
+  if(xT > -90 && xT < W + 90){
+    marker(xT, groundY, "rgba(79,211,166,.88)", "TORTOISE", 62, 1);
+    drawTortoise(xT, groundY, moving, runPhase);
+  }
+  if(xA > -90 && xA < W + 90){
+    marker(xA, groundY, "rgba(245,181,63,.88)", "ACHILLES", 104, -1);
+    drawAchilles(xA, groundY, moving, runPhase);
+  }
+
+  /* スケールバー */
+  var barPx = 120;
+  var wlen = barPx * Math.pow(2, -z) / basePx;
+  ctx.save();
+  ctx.strokeStyle = "rgba(133,146,184,.45)"; ctx.lineWidth = 1;
+  var bx = 26, byy = H - 58;
+  ctx.beginPath();
+  ctx.moveTo(bx, byy - 4); ctx.lineTo(bx, byy + 4);
+  ctx.moveTo(bx, byy);     ctx.lineTo(bx + barPx, byy);
+  ctx.moveTo(bx + barPx, byy - 4); ctx.lineTo(bx + barPx, byy + 4);
+  ctx.stroke();
+  ctx.fillStyle = "rgba(133,146,184,.72)";
+  ctx.font = "10.5px ui-monospace,Consolas,monospace";
+  ctx.textAlign = "left";
+  ctx.fillText(wlen.toExponential(2) + " m", bx, byy - 9);
+  ctx.restore();
+
+  /* 警告 / 誘導 */
+  var msg = "";
+  if(xA < -60)         msg = "2 人が画面の外です — ホイールを下に回して縮小";
+  else if(gapPx < 4) msg = "差が 1 ピクセル未満です — ホイールで拡大（Shift+ホイールで一気に）";
+  else if(gapPx > W * 3) msg = "拡大しすぎです — ホイールを下に回して縮小";
+  if(msg){ $warn.textContent = msg; $warn.className = "show"; }
+  else   { $warn.className = ""; }
+
+  $z.textContent = sci(z);
+  requestAnimationFrame(frame);
+}
+
+updateHUD();
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
